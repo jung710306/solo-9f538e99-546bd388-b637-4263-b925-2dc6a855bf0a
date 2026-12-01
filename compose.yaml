@@ -8,6 +8,9 @@ services:
       DATA_DIR: /data
       PORT_BASE: "9100"  # 样例进程端口段（容器内部回环，无需对外暴露）
       DIR_REPLICAS: "1"
+      # subPath 快照目录总字节上限（按 UTF-8 正文字节计）。
+      # 启动时可覆盖：SNAPSHOT_QUOTA_BYTES=8192 docker compose up；0 或不设 = 不限。
+      SNAPSHOT_QUOTA_BYTES: "${SNAPSHOT_QUOTA_BYTES:-4096}"
     volumes:
       - rollout-data:/data
     restart: unless-stopped

@@ -24,6 +24,7 @@ import random
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
 from contextlib import asynccontextmanager
@@ -34,6 +35,8 @@ import httpx
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+from app.snapshot_store import QuotaExceeded, SnapshotStore
+
 # ---------------------------------------------------------------- 常量与路径
 
 APP_DIR = Path(__file__).resolve().parent
@@ -41,7 +44,8 @@ SAMPLE_APP = APP_DIR / "sample_app.py"
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", str(APP_DIR.parent / "data"))).resolve()
 CM_DIR = DATA_DIR / "configmap"          # “ConfigMap” 数据卷：每键一个文件
-MOUNTS_DIR = DATA_DIR / "mounts"         # subPath 逐进程快照目录
+SNAPSHOTS_DIR = DATA_DIR / "snapshots"   # subPath 内容寻址快照（同正文只存一份）
+MOUNTS_DIR = DATA_DIR / "mounts"         # 旧版逐进程快照目录（仅启动时清理残留）
 LOGS_DIR = DATA_DIR / "logs"             # 样例进程 stdout/stderr
 VERSION_FILE = DATA_DIR / "version.txt"
 PIDS_FILE = DATA_DIR / "pids.json"
@@ -51,6 +55,10 @@ PORT_SPAN = 200
 MAX_EXTRA = 1                 # 全场最多额外开的进程数（等待就绪的也算）
 RETRY_BACKOFF = 6.0           # 候选失败后自动重试的间隔（秒）
 TICK = 0.4                    # 调度引擎节拍（秒）
+
+# subPath 快照目录总字节上限（按 UTF-8 正文字节计）。
+# 未设置/0/负数 = 不限；可在 compose 启动时通过 SNAPSHOT_QUOTA_BYTES 配置。
+SNAPSHOT_QUOTA_BYTES = int(os.environ.get("SNAPSHOT_QUOTA_BYTES", "0"))
 
 SEED_KEYS = {
     "greeting.txt": "hello v1",
@@ -86,11 +94,14 @@ def event(msg: str) -> None:
 class Member:
     """一个真实样例进程。"""
 
-    def __init__(self, mid: str, proc: subprocess.Popen, port: int, fingerprint: str | None):
+    def __init__(self, mid: str, proc: subprocess.Popen, port: int,
+                 fingerprint: str | None, snapshot_digest: str | None = None):
         self.id = mid
         self.proc = proc
         self.port = port
         self.fingerprint = fingerprint      # subPath：启动时所挂键正文的哈希；dir：None
+        # subPath：挂载的内容寻址 blob 哈希（进程退出后凭它释放引用/回收）
+        self.snapshot_digest = snapshot_digest
         self.state = "starting"             # starting | ready | terminating
         self.started_at = time.monotonic()
         self.terminating_since: float | None = None
@@ -123,8 +134,11 @@ class Group:
         self.chaos = {"delay": 0.0, "fail": False}   # 本次发版注入的演练参数
         self.retry_at: float | None = None
         self.attempts = 0
-        self.status = "current"             # current|rolling|waiting_ready|waiting_slot|retry_pending
+        # current|rolling|waiting_ready|waiting_slot|waiting_quota|retry_pending
+        self.status = "current"
         self.last_rollout: dict | None = None
+        # 因快照配额不足而等待空间的信息（腾出空间后引擎自动续跑，无需手动重试）
+        self.quota_wait: dict | None = None
 
     def ready(self) -> list[Member]:
         return [m for m in self.members if m.state == "ready"]
@@ -145,6 +159,7 @@ class Group:
             "ready": len(self.ready()),
             "status": self.status,
             "attempts": self.attempts,
+            "quota_wait": self.quota_wait,
             "members": [m.view() for m in self.members],
             "last_rollout": self.last_rollout,
         }
@@ -154,9 +169,31 @@ GROUPS: dict[str, Group] = {
     name: Group(name, d["mode"], d["key"], d["replicas"]) for name, d in GROUP_DEFS.items()
 }
 USED_PORTS: set[int] = set()
-STATE_LOCK = asyncio.Lock()
+class _AsyncLock:
+    """同步 RLock 的 async 包装。
+
+    引擎与所有 API 都在同一事件循环线程内串行执行；HTTP 工作线程通过
+    run_coroutine_threadsafe 投递回该循环。用可重入同步锁既保留
+    `async with` 写法，又避免 lifespan 持锁等待时与线程投递互相死锁。
+    """
+
+    def __init__(self):
+        self._lock = threading.RLock()
+
+    async def __aenter__(self):
+        self._lock.acquire()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        self._lock.release()
+
+
+STATE_LOCK = _AsyncLock()
 HTTP = httpx.AsyncClient(timeout=1.5)
 _counter = 0
+
+# 内容寻址快照存储：同正文一份 blob、跨键共用、配额管控、退出回收
+SNAPSHOTS = SnapshotStore(SNAPSHOTS_DIR, SNAPSHOT_QUOTA_BYTES)
 
 
 def total_desired() -> int:
@@ -208,9 +245,50 @@ def release_port(port: int) -> None:
     USED_PORTS.discard(port)
 
 
-def spawn_member(g: Group) -> Member:
-    """起一个真实样例进程。subpath 组在此刻生成键正文快照（绑定挂载语义）。"""
+def prepare_snapshot(g: Group) -> tuple[str, Path] | None:
+    """为 subpath 组的候选进程准备内容寻址快照。
+
+    成功返回 (blob 哈希, blob 路径)；配额不足且正文无法复用时返回 None，
+    并把组标记为 waiting_quota（在服副本继续接单，腾出空间后引擎自动续跑）。
+    """
+    text = g.target_text if g.target_text is not None else read_key(g.key)
+    try:
+        digest, blob_path, reused = SNAPSHOTS.acquire(text, g.key)
+    except QuotaExceeded as exc:
+        g.status = "waiting_quota"
+        g.quota_wait = {
+            "since": now_iso(),
+            "key": g.key,
+            "need_bytes": exc.text_bytes,
+            "used_bytes": exc.used,
+            "limit_bytes": exc.limit,
+        }
+        event(f"[{g.name}] 新快照 {exc.text_bytes}B 放不下配额"
+              f"（{exc.used}/{exc.limit}B），保留在服副本继续接单，腾出空间后自动续跑")
+        return None
+    g.target_text = text
+    g.target_fp = digest
+    g.quota_wait = None
+    if reused:
+        event(f"[{g.name}] 复用已有快照 blob={digest[:8]}（同正文跨键/跨进程共用，不重复占额度）")
+    return digest, blob_path
+
+
+def spawn_member(g: Group) -> Member | None:
+    """起一个真实样例进程。subpath 组在此刻获取键正文快照（绑定挂载语义）。
+
+    配额不足时返回 None（不创建任何进程，组状态已由 prepare_snapshot 标记）。
+    """
     global _counter
+    snapshot_digest = None
+    if g.mode == "dir":
+        mount_file = None
+    else:
+        prepared = prepare_snapshot(g)
+        if prepared is None:
+            return None
+        snapshot_digest, mount_file = prepared
+
     _counter += 1
     mid = f"{g.name}-{_counter}"
     port = alloc_port()
@@ -223,21 +301,14 @@ def spawn_member(g: Group) -> Member:
         "READY_DELAY": str(g.chaos["delay"]),
         "FAIL_START": "1" if g.chaos["fail"] else "0",
     })
-    fingerprint = None
     if g.mode == "dir":
         env["MOUNT_DIR"] = str(CM_DIR)
     else:
-        # subPath：把发版时的键正文复制成该进程私有的挂载文件，
-        # 之后 ConfigMap 再变，本进程读到的仍是这份快照。
-        text = g.target_text if g.target_text is not None else read_key(g.key)
-        g.target_text = text
-        g.target_fp = fp_of(text)
-        snap = MOUNTS_DIR / mid
-        snap.mkdir(parents=True, exist_ok=True)
-        (snap / g.key).write_text(text)
+        # subPath：MOUNT_FILE 指向内容寻址 blob（不可变）。ConfigMap 之后再变，
+        # 本进程读到的仍是启动时这份正文；同正文的多个进程指向同一个 blob。
         env["KEY"] = g.key
-        env["MOUNT_FILE"] = str(snap / g.key)
-        fingerprint = fp_of(text)
+        env["MOUNT_FILE"] = str(mount_file)
+        fingerprint = snapshot_digest
     if g.chaos["fail"]:
         # fail 只注入一次：本次候选失败后，重试的候选正常启动。
         g.chaos["fail"] = False
@@ -247,14 +318,26 @@ def spawn_member(g: Group) -> Member:
         [sys.executable, str(SAMPLE_APP)],
         env=env, cwd=str(APP_DIR), stdout=log, stderr=log,
     )
-    m = Member(mid, proc, port, fingerprint)
+    m = Member(mid, proc, port,
+               fingerprint if g.mode == "subpath" else None,
+               snapshot_digest=snapshot_digest)
     g.members.append(m)
     pids = read_pids()
     pids[mid] = proc.pid
     PIDS_FILE.write_text(json.dumps(pids))
     event(f"[{g.name}] 启动进程 {mid} pid={proc.pid} port={port} "
-          f"fp={(fingerprint or '')[:8] or '-'} delay={env['READY_DELAY']}s")
+          f"fp={(m.fingerprint or '')[:8] or '-'} delay={env['READY_DELAY']}s")
     return m
+
+
+def release_member_snapshot(m: Member) -> None:
+    """进程实际退出后释放快照引用；最后一个挂载者退出即回收 blob、归还额度。"""
+    if m.snapshot_digest is None:
+        return
+    reclaimed = SNAPSHOTS.release(m.snapshot_digest)
+    m.snapshot_digest = None
+    if reclaimed:
+        event(f"快照 blob 已回收并归还额度（最后一个挂载进程 {m.id} 已退出）")
 
 
 def terminate_member(g: Group, m: Member, reason: str) -> None:
@@ -311,6 +394,7 @@ def complete_rollout(g: Group) -> None:
     g.chaos = {"delay": 0.0, "fail": False}
     g.retry_at = None
     g.attempts = 0
+    g.quota_wait = None
     event(f"[{g.name}] 换版完成：{len(g.ready())} 个副本实读值均符合 v{VERSION}")
 
 
@@ -325,6 +409,7 @@ async def engine_step() -> None:
                 if rc is not None:
                     g.members.remove(m)
                     release_port(m.port)
+                    release_member_snapshot(m)
                 elif now - (m.terminating_since or now) > 5:
                     m.proc.kill()
                 continue
@@ -332,6 +417,7 @@ async def engine_step() -> None:
                 continue
             g.members.remove(m)
             release_port(m.port)
+            release_member_snapshot(m)
             pids = read_pids()
             pids.pop(m.id, None)
             PIDS_FILE.write_text(json.dumps(pids))
@@ -383,6 +469,14 @@ async def engine_step() -> None:
                     alive += 1
             continue
 
+        # 无换版目标但副本不足（如启动时快照即超配额、或就绪进程意外退出已被收割）：
+        # 以当前键正文为目标，由后续流程持续补位，配额腾出后自动续跑。
+        if (g.target_fp is None and g.alive_count() < g.replicas
+                and not g.starting()):
+            g.target_text = read_key(g.key)
+            g.target_fp = fp_of(g.target_text)
+            g.status = "rolling"
+
         if g.target_fp is None:
             continue  # 所挂键正文没变，无需重建
 
@@ -398,16 +492,30 @@ async def engine_step() -> None:
                 complete_rollout(g)
             continue
 
-        # 需要开候选。就绪数 >= 2 的组先杀一个旧的再开（不占用全场额外名额）；
+        # 快照配额预检：放不下（且无法复用已有 blob）就保留全部在服副本继续接单，
+        # 不杀旧进程、不占名额、不起候选；别的组退出腾出空间后下一拍自动续跑。
+        target_text = g.target_text if g.target_text is not None else read_key(g.key)
+        if not SNAPSHOTS.fits(target_text):
+            if g.quota_wait is None:
+                # 每组每次“进入等待”只记一次拒绝，避免引擎每拍重复计数
+                SNAPSHOTS.note_rejected(target_text, g.key)
+                g.quota_wait = {"since": now_iso(), "key": g.key}
+            g.status = "waiting_quota"
+            continue
+        g.quota_wait = None
+
+        # 就绪数 >= 2 的组先杀一个旧的再开（不占用全场额外名额）；
         # 否则（单副本组）必须占用全场唯一的名额，被占时只能等。
         if stale and len(ready) >= 2:
             terminate_member(g, stale[0], "先杀旧进程腾位（组内仍留有就绪进程）")
-            spawn_member(g)  # alive 不变
-            g.status = "rolling"
+            spawned = spawn_member(g)  # alive 不变
+            if spawned is not None:
+                g.status = "rolling"
         elif alive < budget:
-            spawn_member(g)
-            alive += 1
-            g.status = "rolling"
+            spawned = spawn_member(g)
+            if spawned is not None:
+                alive += 1
+                g.status = "rolling"
         else:
             g.status = "waiting_slot"
 
@@ -431,38 +539,44 @@ def seed_and_cleanup() -> None:
     for key, text in SEED_KEYS.items():
         if not (CM_DIR / key).exists():
             atomic_write_key(key, text)
-    # 清理上次运行残留的样例进程与快照
+    # 清理上次运行残留的样例进程
     for mid, pid in read_pids().items():
         try:
             os.kill(pid, signal.SIGTERM)
         except OSError:
             pass
     PIDS_FILE.write_text("{}")
+    # 清空旧版逐进程快照目录与内容寻址快照存储（重启即重新挂载）
     for child in MOUNTS_DIR.iterdir():
         if child.is_dir():
             for f in child.iterdir():
                 f.unlink()
             child.rmdir()
+    SNAPSHOTS.reset()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     seed_and_cleanup()
-    event(f"数据卷={DATA_DIR} 版本=v{VERSION} 总副本={total_desired()} 额外名额上限=+{MAX_EXTRA}")
+    quota_desc = (f"{SNAPSHOTS.limit_bytes}B" if SNAPSHOTS.limit_bytes else "不限")
+    event(f"数据卷={DATA_DIR} 版本=v{VERSION} 总副本={total_desired()} "
+          f"额外名额上限=+{MAX_EXTRA} 快照配额={quota_desc}")
     async with STATE_LOCK:
-        alive = 0
         for g in GROUPS.values():
             for _ in range(g.replicas):
                 if g.mode == "subpath":
                     g.target_text = read_key(g.key)
                     g.target_fp = fp_of(g.target_text)
-                spawn_member(g)
-                alive += 1
+                spawned = spawn_member(g)
                 if g.mode == "subpath":
+                    if spawned is None:
+                        # 启动即超配额：保留目标，引擎在配额腾出后续跑，不再空转尝试
+                        g.status = "waiting_quota"
+                        break
                     g.target_fp = None
                     g.target_text = None
-        for g in GROUPS.values():
-            g.status = "current"
+            if g.quota_wait is None and g.target_fp is None:
+                g.status = "current"
     engine = asyncio.create_task(engine_loop())
     yield
     engine.cancel()
@@ -479,7 +593,8 @@ app = FastAPI(
     title="ConfigMap 发版演练",
     version=str(VERSION),
     description="目录挂载沿用原进程读新文件；subPath 仅在所挂键正文变更时重建。"
-                "全场换版最多额外开一个进程，各组始终有就绪进程接单。",
+                "subPath 快照内容寻址、同正文跨键只存一份，受 UTF-8 字节配额管控："
+                "新快照放不下时在服副本继续接单，腾出空间后自动续跑；进程退出即回收。",
     lifespan=lifespan,
 )
 
@@ -536,6 +651,7 @@ async def publish(req: PublishRequest):
             }
             g.retry_at = None
             g.attempts = 0
+            g.quota_wait = None
             g.status = "rolling"
             triggered.append(g.name)
             event(f"[{g.name}] 键 {g.key} 正文变更 -> 开始换版到 v{VERSION} "
@@ -605,7 +721,31 @@ async def get_rollouts():
     """各组换版状态。只有所有副本实读值符合新版，状态才会回到 current 并记录完成。"""
     async with STATE_LOCK:
         return {name: {"status": g.status, "attempts": g.attempts,
+                       "quota_wait": g.quota_wait,
                        "last_rollout": g.last_rollout} for name, g in GROUPS.items()}
+
+
+@app.get("/snapshots")
+async def get_snapshots():
+    """快照存储用量：字节上限、已用/剩余、每个 blob 的引用方与等空间的组。
+
+    - used_bytes 按 UTF-8 正文字节计；同正文只存一份 blob，refs>1 即跨进程/跨键共用。
+    - waiting_groups 列出因新快照放不下而保留在服副本、等待腾空间自动续跑的组。
+    """
+    async with STATE_LOCK:
+        view = SNAPSHOTS.view()
+        view["waiting_groups"] = [
+            {
+                "name": g.name,
+                "mount_key": g.key,
+                "target_digest": (g.target_fp or "")[:8] or None,
+                "ready": len(g.ready()),
+                "desired": g.replicas,
+                "quota_wait": g.quota_wait,
+            }
+            for g in GROUPS.values() if g.status == "waiting_quota"
+        ]
+        return view
 
 
 @app.get("/events")
